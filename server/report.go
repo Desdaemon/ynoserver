@@ -127,7 +127,17 @@ func initModBot() {
 			content := fmt.Sprintf("*%s has been muted by %s*", targetName, action.Member.DisplayName())
 
 			resp.Type = discordgo.InteractionResponseUpdateMessage
-			resp.Data = &discordgo.InteractionResponseData{Content: content, Embeds: action.Message.Embeds}
+			resp.Data = &discordgo.InteractionResponseData{Content: content, Embeds: action.Message.Embeds, Components: []discordgo.MessageComponent{
+				discordgo.ActionsRow{
+					Components: []discordgo.MessageComponent{
+						discordgo.Button{
+							Label:    "Unmute",
+							Style:    discordgo.SecondaryButton,
+							CustomID: "unmute:" + uuid,
+						},
+					},
+				},
+			}}
 			if len(resp.Data.Embeds) >= 1 {
 				if desc := resp.Data.Embeds[0].Description; desc != "" {
 					if unquoted, ok := strings.CutPrefix(desc, "> "); ok {
@@ -148,7 +158,17 @@ func initModBot() {
 			content := fmt.Sprintf("*%s has been **banned** by %s*", targetName, action.Member.DisplayName())
 
 			resp.Type = discordgo.InteractionResponseUpdateMessage
-			resp.Data = &discordgo.InteractionResponseData{Content: content, Embeds: action.Message.Embeds}
+			resp.Data = &discordgo.InteractionResponseData{Content: content, Embeds: action.Message.Embeds, Components: []discordgo.MessageComponent{
+				discordgo.ActionsRow{
+					Components: []discordgo.MessageComponent{
+						discordgo.Button{
+							Label:    "Unban",
+							Style:    discordgo.SecondaryButton,
+							CustomID: "unban:" + uuid,
+						},
+					},
+				},
+			}}
 			if len(resp.Data.Embeds) >= 1 {
 				if desc := resp.Data.Embeds[0].Description; desc != "" {
 					if unquoted, ok := strings.CutPrefix(desc, "> "); ok {
@@ -160,11 +180,37 @@ func initModBot() {
 			markAsResolved(uuid)
 		}
 
+		doUnban := func() {
+			if err := unbanPlayerUnchecked(uuid); err != nil {
+				setResponse(&resp, fmt.Sprintf("Failed to unban player uuid=%s; %s", uuid, err))
+				return
+			}
+			targetName := getNameFromUuid(uuid)
+			content := fmt.Sprintf("%s has been unbanned by %s", targetName, action.Member.DisplayName())
+			resp.Type = discordgo.InteractionResponseUpdateMessage
+			resp.Data = &discordgo.InteractionResponseData{Content: content, Embeds: action.Message.Embeds}
+		}
+
+		doUnmute := func() {
+			if err := unmutePlayerUnchecked(uuid); err != nil {
+				setResponse(&resp, fmt.Sprintf("Failed to unmute player uuid=%s; %s", uuid, err))
+				return
+			}
+			targetName := getNameFromUuid(uuid)
+			content := fmt.Sprintf("%s has been unmuted by %s", targetName, action.Member.DisplayName())
+			resp.Type = discordgo.InteractionResponseUpdateMessage
+			resp.Data = &discordgo.InteractionResponseData{Content: content, Embeds: action.Message.Embeds}
+		}
+
 		switch cmd {
 		case "ban":
 			doBan(false, false)
 		case "mute":
 			doMute(false)
+		case "unban":
+			doUnban()
+		case "unmute":
+			doUnmute()
 		case "ack":
 			targetName := getNameFromUuid(uuid)
 			content := fmt.Sprintf("*Report on %s acknowledged by %s*", targetName, action.Member.DisplayName())
@@ -191,9 +237,9 @@ func initModBot() {
 					log.Printf("getReportersForPlayer: %s", err)
 					return
 				}
-				reportsContent := ""
+				var reportsContent strings.Builder
 				for reporter, reason := range reports {
-					reportsContent += fmt.Sprintf("%s: `%s`  \n", reporter, getReadableReportReason(reason))
+					fmt.Fprintf(&reportsContent, "%s: `%s`  \n", reporter, getReadableReportReason(reason))
 				}
 				resp.Type = discordgo.InteractionResponseChannelMessageWithSource
 				resp.Data = &discordgo.InteractionResponseData{
@@ -201,7 +247,7 @@ func initModBot() {
 					Embeds: []*discordgo.MessageEmbed{
 						{
 							Title:       fmt.Sprintf("Reporters for `msgid=%s`", ynoMsgId),
-							Description: reportsContent,
+							Description: reportsContent.String(),
 						},
 					},
 				}
@@ -346,53 +392,75 @@ func botHandleModalResponse(resp *discordgo.InteractionResponse, data discordgo.
 }
 
 func botHandleCommandResponse(resp *discordgo.InteractionResponse, data discordgo.ApplicationCommandInteractionData) {
-	args := data.Options
 	switch data.Name {
 	case "pinfo":
-		if len(args) != 1 {
-			setResponse(resp, "Usage: /pinfo <NAME|UUID>")
-			return
-		}
-		playerid := args[0].StringValue()
-		var (
-			onlineGames   []string
-			name, uuid    string
-			banned, muted bool
-			err           error
-		)
-		rows, err := db.Query(`
+		botHandlePinfo(resp, data.Options)
+	case "pban":
+		fallthrough
+	case "punban":
+		fallthrough
+	case "pmute":
+		fallthrough
+	case "punmute":
+		botHandleMuteBanCommand(data.Name, resp, data.Options)
+	default:
+		setResponse(resp, "Unknown command")
+	}
+}
+
+func botHandlePinfo(resp *discordgo.InteractionResponse, args []*discordgo.ApplicationCommandInteractionDataOption) {
+	if len(args) != 1 {
+		setResponse(resp, "Usage: /pinfo <NAME|UUID>")
+		return
+	}
+	playerid := args[0].StringValue()
+	var (
+		onlineGames   []string
+		name, uuid    string
+		banned, muted bool
+		err           error
+	)
+	rows, err := db.Query(`
 SELECT
 	pgd.name, pgd.uuid, pgd.game, pgd.online, players.banned, players.muted
 FROM playerGameData pgd
 JOIN players ON players.uuid = pgd.uuid
 WHERE pgd.name = ? OR pgd.uuid = ?`, playerid, playerid)
+	if err != nil {
+		setResponse(resp, fmt.Sprintf("pinfo: sql error: %s", err))
+		return
+	}
+
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			game   string
+			online bool
+		)
+		err = rows.Scan(&name, &uuid, &game, &online, &banned, &muted)
 		if err != nil {
 			setResponse(resp, fmt.Sprintf("pinfo: sql error: %s", err))
 			return
 		}
-
-		defer rows.Close()
-		for rows.Next() {
-			var (
-				game   string
-				online bool
-			)
-			err = rows.Scan(&name, &uuid, &game, &online, &banned, &muted)
-			if err != nil {
-				setResponse(resp, fmt.Sprintf("pinfo: sql error: %s", err))
-				return
-			}
-			if online {
-				onlineGames = append(onlineGames, game)
-			}
+		if online {
+			onlineGames = append(onlineGames, game)
 		}
-		msg := fmt.Sprintf(`##### Player Info
+	}
+	msg := fmt.Sprintf(`Player Info
 name=%s uuid=%s
 banned=%t muted=%t
 online in: %s`, name, uuid, banned, muted, strings.Join(onlineGames, ", "))
-		setResponse(resp, msg)
-	default:
-		setResponse(resp, "Unknown command")
+	setResponse(resp, msg)
+}
+
+func botHandleMuteBanCommand(cmd string, resp *discordgo.InteractionResponse, args []*discordgo.ApplicationCommandInteractionDataOption) {
+	if len(args) != 1 {
+		setResponse(resp, "Usage: /pinfo <NAME|UUID>")
+		return
+	}
+	playerid := args[0].StringValue()
+	switch cmd {
+	case "pban":
 	}
 }
 
@@ -407,6 +475,74 @@ func registerBotCommands() (err error) {
 		&discordgo.ApplicationCommand{
 			Name:        "pinfo",
 			Description: "Show player info",
+			Options: []*discordgo.ApplicationCommandOption{
+				{
+					Type:        discordgo.ApplicationCommandOptionString,
+					Name:        "name",
+					Description: "player name or uuid",
+					Required:    true,
+				},
+			},
+		},
+	)
+
+	_, err = bot.ApplicationCommandCreate(
+		bot.State.User.ID,
+		config.moderation.guildId,
+		&discordgo.ApplicationCommand{
+			Name:        "pban",
+			Description: "Ban a player",
+			Options: []*discordgo.ApplicationCommandOption{
+				{
+					Type:        discordgo.ApplicationCommandOptionString,
+					Name:        "name",
+					Description: "player name or uuid",
+					Required:    true,
+				},
+			},
+		},
+	)
+
+	_, err = bot.ApplicationCommandCreate(
+		bot.State.User.ID,
+		config.moderation.guildId,
+		&discordgo.ApplicationCommand{
+			Name:        "punban",
+			Description: "Unban a player",
+			Options: []*discordgo.ApplicationCommandOption{
+				{
+					Type:        discordgo.ApplicationCommandOptionString,
+					Name:        "name",
+					Description: "player name or uuid",
+					Required:    true,
+				},
+			},
+		},
+	)
+
+	_, err = bot.ApplicationCommandCreate(
+		bot.State.User.ID,
+		config.moderation.guildId,
+		&discordgo.ApplicationCommand{
+			Name:        "pmute",
+			Description: "Mute a player (indefinitely)",
+			Options: []*discordgo.ApplicationCommandOption{
+				{
+					Type:        discordgo.ApplicationCommandOptionString,
+					Name:        "name",
+					Description: "player name or uuid",
+					Required:    true,
+				},
+			},
+		},
+	)
+
+	_, err = bot.ApplicationCommandCreate(
+		bot.State.User.ID,
+		config.moderation.guildId,
+		&discordgo.ApplicationCommand{
+			Name:        "punmute",
+			Description: "Unban a player",
 			Options: []*discordgo.ApplicationCommandOption{
 				{
 					Type:        discordgo.ApplicationCommandOptionString,
@@ -500,9 +636,9 @@ func formatReportLog(obj any, targetUuid, ynoMsgId, originalMsg, game string, re
 	if originalMsg != "" {
 		originalMsg = fmt.Sprintf("> *%s*", originalMsg)
 	}
-	reasonsString := ""
+	var reasonsString strings.Builder
 	for reason, count := range reasons {
-		reasonsString += fmt.Sprintf("- `%s`: %d\n", getReadableReportReason(reason), count)
+		fmt.Fprintf(&reasonsString, "- `%s`: %d\n", getReadableReportReason(reason), count)
 	}
 
 	verifiedString := "false"
@@ -521,7 +657,7 @@ func formatReportLog(obj any, targetUuid, ynoMsgId, originalMsg, game string, re
 		Fields: []*discordgo.MessageEmbedField{
 			{
 				Name:  "Reasons",
-				Value: reasonsString,
+				Value: reasonsString.String(),
 			},
 			{
 				Name:   "Verified",
